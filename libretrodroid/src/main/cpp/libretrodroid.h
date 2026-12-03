@@ -69,6 +69,7 @@ public:
 
     std::pair<int8_t*, size_t> serializeState();
     void setRewindCaptureEnabled(bool enabled);
+    void cancelRewindCapture();
     std::pair<std::vector<uint8_t>, std::vector<uint8_t>> captureRewindState();
     bool unserializeState(int8_t *data, size_t size);
 
@@ -196,7 +197,13 @@ private:
     bool dirtyVideo = false;
 
     std::mutex coreLock;
-    bool rewindCaptureEnabled = false;
+    bool rewindCaptureEnabled = false, rewindHardware = false;
+    uint64_t rewindVideoFrames = 0, rewindFrameCredit = 0;
+    GLuint rewindPbo = 0, rewindFbo = 0, rewindTexture = 0;
+    GLsync rewindFence = nullptr;
+    unsigned rewindPendingWidth = 0, rewindPendingHeight = 0;
+    std::vector<uint8_t> rewindPendingState;
+    void clearRewindReadback();
     std::vector<uint8_t> rewindFrame;
     unsigned rewindWidth = 0, rewindHeight = 0;
     int rewindPixelFormat = 0;

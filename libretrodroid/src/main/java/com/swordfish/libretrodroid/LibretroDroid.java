@@ -160,14 +160,15 @@ public class LibretroDroid {
 
     public static native byte[] serializeState();
 
-    /** Opt in only for bounded software-core rewind. Call on the emulation thread. */
+    /** Opt in only for bounded rewind. Call on the emulation thread. */
     public static native void setRewindCaptureEnabled(boolean enabled);
 
-    /** Atomic state + raw thumbnail; null until a valid software frame exists.
+    /** Atomic state + raw thumbnail; null when unavailable, empty array while GPU capture is pending.
      * Image bytes: little-endian width/height then ARGB color integers.
-     * Call on the emulation thread and compress the returned image elsewhere.
+     * Call on the emulation thread, poll pending capture on a later frame, and compress elsewhere.
      */
     public static native byte[][] captureRewindState();
+    public static native void cancelRewindCapture();
     public static native boolean unserializeState(byte[] state);
 
     public static native void setCheat(int index, boolean enable, String code);

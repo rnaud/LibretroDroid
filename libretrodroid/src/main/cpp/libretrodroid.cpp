@@ -105,7 +105,8 @@ void LibretroDroid::updateAudioSampleRateMultiplier() {
 
 // TODO... Do we really need this?
 void LibretroDroid::resetGlobalVariables() {
-    rewindCaptureEnabled = false;
+    rewindCaptureEnabled = false; rewindHardware = false; rewindVideoFrames = rewindFrameCredit = 0;
+    rewindPbo = rewindFbo = rewindTexture = 0; rewindFence = nullptr; rewindPendingState.clear();
     rewindFrame.clear(); rewindWidth = rewindHeight = 0;
     core = nullptr;
     audio = nullptr;
@@ -163,6 +164,7 @@ void LibretroDroid::setControllerType(unsigned int port, unsigned int type) {
 
 bool LibretroDroid::unserializeState(int8_t *data, size_t size) {
     std::lock_guard<std::mutex> lock(coreLock);
+    rewindFrameCredit = 0;
 
     return core->retro_unserialize(data, size);
 }
@@ -228,6 +230,8 @@ void LibretroDroid::onSurfaceChanged(unsigned int width, unsigned int height) {
 
 void LibretroDroid::onSurfaceCreated() {
     LOGD("Performing libretrodroid onSurfaceCreated");
+    // Previous handles belong to the old EGL context, which Android destroyed.
+    rewindPbo = rewindFbo = rewindTexture = 0; rewindFence = nullptr; rewindPendingState.clear();
     VulkanBridge::get().initialize();
 
     struct retro_system_av_info system_av_info {};
@@ -524,7 +528,10 @@ void LibretroDroid::step() {
     }
 
     for (size_t i = 0; i < frames * frameSpeed; i++) {
-        core->retro_run();
+        // Some cores (Mupen64Plus) yield a frame while serializing. That frame
+        // already belongs to this display tick; do not advance the game twice.
+        if (rewindFrameCredit) --rewindFrameCredit;
+        else core->retro_run();
         // Between frames, not during one: a value read mid-frame may be torn, and
         // rcheevos assumes it is looking at a settled frame. Inside the loop
         // rather than after it so a run that advanced two frames is evaluated
@@ -602,10 +609,12 @@ void LibretroDroid::handleVideoRefresh(
     unsigned int height,
     size_t pitch
 ) {
+    ++rewindVideoFrames;
     // Only software cores explicitly opting into rewind pay this bounded memcpy.
     // Copy before the renderer can convert/mutate a 0RGB1555 source in place.
     // Null means a duplicate frame; keep the preceding image in that case.
     if (rewindCaptureEnabled && data) {
+        rewindHardware = data == RETRO_HW_FRAME_BUFFER_VALID;
         const int format = Environment::getInstance().getPixelFormat();
         const size_t row = static_cast<size_t>(width) * (format == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2);
         if (data != RETRO_HW_FRAME_BUFFER_VALID && width && height && width <= 4096 && height <= 4096 &&
@@ -615,7 +624,8 @@ void LibretroDroid::handleVideoRefresh(
                 memcpy(rewindFrame.data() + y * row, static_cast<const uint8_t*>(data) + y * pitch, row);
             rewindWidth = width; rewindHeight = height; rewindPixelFormat = format;
         } else {
-            rewindFrame.clear(); rewindWidth = rewindHeight = 0;
+            rewindFrame.clear();
+            rewindWidth = rewindHardware ? width : 0; rewindHeight = rewindHardware ? height : 0;
         }
     }
     if (video) {
@@ -655,6 +665,8 @@ uintptr_t LibretroDroid::handleGetCurrentFrameBuffer() {
 
 void LibretroDroid::reset() {
     std::lock_guard<std::mutex> lock(coreLock);
+    rewindFrameCredit = 0;
+    clearRewindReadback();
 
     core->retro_reset();
 }
@@ -673,23 +685,119 @@ std::pair<int8_t*, size_t> LibretroDroid::serializeState() {
 void LibretroDroid::setRewindCaptureEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(coreLock);
     rewindCaptureEnabled = enabled;
-    if (!enabled) { rewindFrame.clear(); rewindWidth = rewindHeight = 0; }
+    if (!enabled) { clearRewindReadback(); rewindFrame.clear(); rewindWidth = rewindHeight = 0; rewindHardware = false; }
 }
 
-// Called between frames on the emulation thread. No screen readback, waiting for
-// a compositor callback, changing speed, or JPEG encoding inside this boundary.
+void LibretroDroid::cancelRewindCapture() {
+    std::lock_guard<std::mutex> lock(coreLock);
+    clearRewindReadback();
+}
+
+void LibretroDroid::clearRewindReadback() {
+    if (rewindFence) glDeleteSync(rewindFence);
+    if (rewindPbo) glDeleteBuffers(1, &rewindPbo);
+    if (rewindFbo) glDeleteFramebuffers(1, &rewindFbo);
+    if (rewindTexture) glDeleteTextures(1, &rewindTexture);
+    rewindFence = nullptr; rewindPbo = rewindFbo = rewindTexture = 0;
+    rewindPendingState.clear();
+}
+
+// Match the core's counter-clockwise quarter turns for vertical arcade games.
+static void rotateRewindImage(std::vector<uint8_t>& image) {
+    if (image.size() < 8) return;
+    const int turns = (static_cast<int>(std::lround(-Environment::getInstance().getScreenRotation() / (M_PI / 2.0))) % 4 + 4) % 4;
+    unsigned w = 0, h = 0;
+    for (unsigned b=0; b<4; ++b) { w |= unsigned(image[b]) << (8*b); h |= unsigned(image[4+b]) << (8*b); }
+    for (int turn=0; turn<turns; ++turn) {
+        std::vector<uint8_t> rotated(image.size());
+        for (unsigned b=0; b<4; ++b) { rotated[b]=h >> (8*b); rotated[4+b]=w >> (8*b); }
+        for (unsigned y=0; y<h; ++y) for (unsigned x=0; x<w; ++x)
+            memcpy(rotated.data()+8+((w-1-x)*h+y)*4, image.data()+8+(y*w+x)*4, 4);
+        image=std::move(rotated); std::swap(w,h);
+    }
+}
+
+// Called between frames. Hardware images use a small PBO and a zero-timeout
+// fence poll: never wait for the GPU or hold gameplay across an async callback.
+// An empty state with a nonempty image signals a pending readback to JNI.
 std::pair<std::vector<uint8_t>, std::vector<uint8_t>> LibretroDroid::captureRewindState() {
     std::lock_guard<std::mutex> lock(coreLock);
-    if (!core || rewindFrame.empty() || !rewindCaptureEnabled) return {};
+    if (!core || !rewindCaptureEnabled) return {};
+    if (rewindFence) {
+        GLenum status = glClientWaitSync(rewindFence, 0, 0);
+        if (status == GL_TIMEOUT_EXPIRED) return {{}, {0}};
+        if (status == GL_WAIT_FAILED) { clearRewindReadback(); return {}; }
+        const unsigned w = rewindPendingWidth, h = rewindPendingHeight;
+        GLint previous; glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, rewindPbo);
+        const auto* rgba = static_cast<const uint8_t*>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, w*h*4, GL_MAP_READ_BIT));
+        std::vector<uint8_t> image;
+        if (rgba) {
+            image.resize(8 + w*h*4);
+            for (unsigned byte=0; byte<4; ++byte) { image[byte] = w >> (8*byte); image[4+byte] = h >> (8*byte); }
+            const bool flip = Environment::getInstance().isBottomLeftOrigin();
+            for (unsigned y=0; y<h; ++y) for (unsigned x=0; x<w; ++x) {
+                const size_t from = ((flip ? h-1-y : y)*w+x)*4, to = 8+(y*w+x)*4;
+                image[to]=rgba[from+2]; image[to+1]=rgba[from+1]; image[to+2]=rgba[from]; image[to+3]=255;
+            }
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, previous);
+        rotateRewindImage(image);
+        auto state = std::move(rewindPendingState);
+        clearRewindReadback();
+        return image.empty() ? std::pair<std::vector<uint8_t>,std::vector<uint8_t>>{} : std::make_pair(std::move(state),std::move(image));
+    }
+    if (!rewindWidth || !rewindHeight || (!rewindHardware && rewindFrame.empty())) return {};
     const size_t size = core->retro_serialize_size();
-    if (!size || size > 2 * 1024 * 1024) return {};
-    std::vector<uint8_t> state(size);
-    if (!core->retro_serialize(state.data(), size)) return {};
+    if (!size || size > 64 * 1024 * 1024) return {};
     const float reportedAspect = getAspectRatio();
     const float aspect = reportedAspect > 0.05f && reportedAspect < 20.0f
         ? reportedAspect : static_cast<float>(rewindWidth) / rewindHeight;
     const unsigned w = aspect >= 1 ? 256 : std::max(1u, static_cast<unsigned>(256 * aspect));
     const unsigned h = aspect >= 1 ? std::max(1u, static_cast<unsigned>(256 / aspect)) : 256;
+    std::vector<uint8_t> state(size);
+    const auto before = rewindVideoFrames;
+    const bool saved = core->retro_serialize(state.data(), size);
+    // Mupen advances its coroutine to the next VI for a save job, bypassing
+    // retro_run's video callback on that path.
+    retro_system_info info{}; core->retro_get_system_info(&info);
+    auto advanced = rewindVideoFrames - before;
+    if (saved && info.library_name && std::string(info.library_name) == "Mupen64Plus-Next")
+        advanced = std::max<uint64_t>(advanced, 1);
+    rewindFrameCredit += advanced;
+    if (!saved) return {};
+    if (rewindHardware) {
+        if (openglESVersion < 3 || !video) return {};
+        GLint read, draw, texture, pack, packAlignment, rowLength, skipRows, skipPixels;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture); glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&pack);
+        glGetIntegerv(GL_PACK_ALIGNMENT,&packAlignment); glGetIntegerv(GL_PACK_ROW_LENGTH,&rowLength);
+        glGetIntegerv(GL_PACK_SKIP_ROWS,&skipRows); glGetIntegerv(GL_PACK_SKIP_PIXELS,&skipPixels);
+        glGenTextures(1,&rewindTexture); glBindTexture(GL_TEXTURE_2D,rewindTexture);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glGenFramebuffers(1,&rewindFbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER,rewindFbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,rewindTexture,0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER,video->getCurrentFramebuffer());
+        const bool scissor = glIsEnabled(GL_SCISSOR_TEST); glDisable(GL_SCISSOR_TEST);
+        glBlitFramebuffer(0,0,rewindWidth,rewindHeight,0,0,w,h,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+        if (scissor) glEnable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER,rewindFbo);
+        glGenBuffers(1,&rewindPbo); glBindBuffer(GL_PIXEL_PACK_BUFFER,rewindPbo);
+        glBufferData(GL_PIXEL_PACK_BUFFER,w*h*4,nullptr,GL_STREAM_READ);
+        glPixelStorei(GL_PACK_ALIGNMENT,1); glPixelStorei(GL_PACK_ROW_LENGTH,0);
+        glPixelStorei(GL_PACK_SKIP_ROWS,0); glPixelStorei(GL_PACK_SKIP_PIXELS,0);
+        glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+        rewindFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0); glFlush();
+        glPixelStorei(GL_PACK_ALIGNMENT,packAlignment); glPixelStorei(GL_PACK_ROW_LENGTH,rowLength);
+        glPixelStorei(GL_PACK_SKIP_ROWS,skipRows); glPixelStorei(GL_PACK_SKIP_PIXELS,skipPixels);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER,pack); glBindTexture(GL_TEXTURE_2D,texture);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER,read); glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);
+        if (!rewindFence) { clearRewindReadback(); return {}; }
+        rewindPendingWidth=w; rewindPendingHeight=h; rewindPendingState=std::move(state);
+        return {{}, {0}};
+    }
     // Little-endian width, height, followed by Android ARGB color integers.
     std::vector<uint8_t> image(8 + w * h * 4);
     auto put = [&](size_t offset, uint32_t value) {
@@ -713,6 +821,7 @@ std::pair<std::vector<uint8_t>, std::vector<uint8_t>> LibretroDroid::captureRewi
         }
         put(8 + (y * w + x) * 4, color);
     }
+    rotateRewindImage(image);
     return {std::move(state), std::move(image)};
 }
 

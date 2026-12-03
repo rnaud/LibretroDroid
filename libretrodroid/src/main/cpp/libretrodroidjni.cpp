@@ -205,11 +205,21 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setRewindC
     LibretroDroid::getInstance().setRewindCaptureEnabled(enabled);
 }
 
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_cancelRewindCapture(JNIEnv*, jclass) {
+    LibretroDroid::getInstance().cancelRewindCapture();
+}
+
 JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_captureRewindState(
     JNIEnv* env, jclass) {
     try {
         auto capture = LibretroDroid::getInstance().captureRewindState();
-        if (capture.first.empty() || capture.second.empty()) return nullptr;
+        if (capture.second.empty()) return nullptr;
+        if (capture.first.empty()) {
+            jclass bytes = env->FindClass("[B");
+            jobjectArray pending = env->NewObjectArray(0, bytes, nullptr);
+            env->DeleteLocalRef(bytes);
+            return pending;
+        }
         jclass bytes = env->FindClass("[B");
         jobjectArray result = env->NewObjectArray(2, bytes, nullptr);
         env->DeleteLocalRef(bytes);
