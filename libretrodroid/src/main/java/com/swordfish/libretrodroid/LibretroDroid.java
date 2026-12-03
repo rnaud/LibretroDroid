@@ -159,6 +159,15 @@ public class LibretroDroid {
     public static native void setViewportAlignment(int viewportAlignment);
 
     public static native byte[] serializeState();
+
+    /** Opt in only for bounded software-core rewind. Call on the emulation thread. */
+    public static native void setRewindCaptureEnabled(boolean enabled);
+
+    /** Atomic state + raw thumbnail; null until a valid software frame exists.
+     * Image bytes: little-endian width/height then ARGB color integers.
+     * Call on the emulation thread and compress the returned image elsewhere.
+     */
+    public static native byte[][] captureRewindState();
     public static native boolean unserializeState(byte[] state);
 
     public static native void setCheat(int index, boolean enable, String code);

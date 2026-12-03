@@ -200,6 +200,36 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_unseri
     }
 }
 
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setRewindCaptureEnabled(
+    JNIEnv*, jclass, jboolean enabled) {
+    LibretroDroid::getInstance().setRewindCaptureEnabled(enabled);
+}
+
+JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_captureRewindState(
+    JNIEnv* env, jclass) {
+    try {
+        auto capture = LibretroDroid::getInstance().captureRewindState();
+        if (capture.first.empty() || capture.second.empty()) return nullptr;
+        jclass bytes = env->FindClass("[B");
+        jobjectArray result = env->NewObjectArray(2, bytes, nullptr);
+        env->DeleteLocalRef(bytes);
+        if (!result) return nullptr;
+        const std::vector<uint8_t>* parts[] = {&capture.first, &capture.second};
+        for (int i = 0; i < 2; ++i) {
+            const auto& part = *parts[i];
+            jbyteArray array = env->NewByteArray(part.size());
+            if (!array) return nullptr;
+            env->SetByteArrayRegion(array, 0, part.size(), reinterpret_cast<const jbyte*>(part.data()));
+            env->SetObjectArrayElement(result, i, array);
+            env->DeleteLocalRef(array);
+        }
+        return result;
+    } catch (const std::exception& error) {
+        LOGE("Rewind capture failed: %s", error.what());
+        return nullptr;
+    }
+}
+
 JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_serializeState(
     JNIEnv* env,
     jclass obj

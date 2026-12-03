@@ -68,6 +68,8 @@ public:
     void resetCheat();
 
     std::pair<int8_t*, size_t> serializeState();
+    void setRewindCaptureEnabled(bool enabled);
+    std::pair<std::vector<uint8_t>, std::vector<uint8_t>> captureRewindState();
     bool unserializeState(int8_t *data, size_t size);
 
     /**
@@ -194,6 +196,10 @@ private:
     bool dirtyVideo = false;
 
     std::mutex coreLock;
+    bool rewindCaptureEnabled = false;
+    std::vector<uint8_t> rewindFrame;
+    unsigned rewindWidth = 0, rewindHeight = 0;
+    int rewindPixelFormat = 0;
 
     std::unique_ptr<Core> core;
     std::unique_ptr<Audio> audio;

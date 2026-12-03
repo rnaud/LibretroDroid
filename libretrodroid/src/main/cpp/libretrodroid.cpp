@@ -105,6 +105,8 @@ void LibretroDroid::updateAudioSampleRateMultiplier() {
 
 // TODO... Do we really need this?
 void LibretroDroid::resetGlobalVariables() {
+    rewindCaptureEnabled = false;
+    rewindFrame.clear(); rewindWidth = rewindHeight = 0;
     core = nullptr;
     audio = nullptr;
     video = nullptr;
@@ -600,6 +602,22 @@ void LibretroDroid::handleVideoRefresh(
     unsigned int height,
     size_t pitch
 ) {
+    // Only software cores explicitly opting into rewind pay this bounded memcpy.
+    // Copy before the renderer can convert/mutate a 0RGB1555 source in place.
+    // Null means a duplicate frame; keep the preceding image in that case.
+    if (rewindCaptureEnabled && data) {
+        const int format = Environment::getInstance().getPixelFormat();
+        const size_t row = static_cast<size_t>(width) * (format == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2);
+        if (data != RETRO_HW_FRAME_BUFFER_VALID && width && height && width <= 4096 && height <= 4096 &&
+            row <= pitch && row * height <= 8 * 1024 * 1024) {
+            rewindFrame.resize(row * height);
+            for (unsigned y = 0; y < height; ++y)
+                memcpy(rewindFrame.data() + y * row, static_cast<const uint8_t*>(data) + y * pitch, row);
+            rewindWidth = width; rewindHeight = height; rewindPixelFormat = format;
+        } else {
+            rewindFrame.clear(); rewindWidth = rewindHeight = 0;
+        }
+    }
     if (video) {
         video->onNewFrame(data, width, height, pitch);
 
@@ -650,6 +668,52 @@ std::pair<int8_t*, size_t> LibretroDroid::serializeState() {
     core->retro_serialize(data, size);
 
     return std::pair(data, size);
+}
+
+void LibretroDroid::setRewindCaptureEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    rewindCaptureEnabled = enabled;
+    if (!enabled) { rewindFrame.clear(); rewindWidth = rewindHeight = 0; }
+}
+
+// Called between frames on the emulation thread. No screen readback, waiting for
+// a compositor callback, changing speed, or JPEG encoding inside this boundary.
+std::pair<std::vector<uint8_t>, std::vector<uint8_t>> LibretroDroid::captureRewindState() {
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (!core || rewindFrame.empty() || !rewindCaptureEnabled) return {};
+    const size_t size = core->retro_serialize_size();
+    if (!size || size > 2 * 1024 * 1024) return {};
+    std::vector<uint8_t> state(size);
+    if (!core->retro_serialize(state.data(), size)) return {};
+    const float reportedAspect = getAspectRatio();
+    const float aspect = reportedAspect > 0.05f && reportedAspect < 20.0f
+        ? reportedAspect : static_cast<float>(rewindWidth) / rewindHeight;
+    const unsigned w = aspect >= 1 ? 256 : std::max(1u, static_cast<unsigned>(256 * aspect));
+    const unsigned h = aspect >= 1 ? std::max(1u, static_cast<unsigned>(256 / aspect)) : 256;
+    // Little-endian width, height, followed by Android ARGB color integers.
+    std::vector<uint8_t> image(8 + w * h * 4);
+    auto put = [&](size_t offset, uint32_t value) {
+        for (unsigned byte = 0; byte < 4; ++byte) image[offset + byte] = value >> (8 * byte);
+    };
+    put(0, w); put(4, h);
+    for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+        const size_t index = static_cast<size_t>(y * rewindHeight / h) * rewindWidth + x * rewindWidth / w;
+        uint32_t color;
+        if (rewindPixelFormat == RETRO_PIXEL_FORMAT_XRGB8888) {
+            memcpy(&color, rewindFrame.data() + index * 4, 4);
+            color |= 0xff000000u;
+        } else {
+            uint16_t pixel; memcpy(&pixel, rewindFrame.data() + index * 2, 2);
+            const bool rgb565 = rewindPixelFormat == RETRO_PIXEL_FORMAT_RGB565;
+            const unsigned red = (pixel >> (rgb565 ? 11 : 10)) & 31;
+            const unsigned green = (pixel >> 5) & (rgb565 ? 63 : 31);
+            const unsigned blue = pixel & 31;
+            color = 0xff000000u | ((red * 255 / 31) << 16) |
+                ((green * 255 / (rgb565 ? 63 : 31)) << 8) | (blue * 255 / 31);
+        }
+        put(8 + (y * w + x) * 4, color);
+    }
+    return {std::move(state), std::move(image)};
 }
 
 void LibretroDroid::resetCheat() {
