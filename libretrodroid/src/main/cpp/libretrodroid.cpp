@@ -29,6 +29,7 @@ bool restoreVitaSegv = false;
 #include <EGL/egl.h>
 
 #include <string>
+#include <cmath>
 #include <utility>
 #include <vector>
 #include <unordered_set>
@@ -754,8 +755,13 @@ std::pair<std::vector<uint8_t>, std::vector<uint8_t>> LibretroDroid::captureRewi
     const float reportedAspect = getAspectRatio();
     const float aspect = reportedAspect > 0.05f && reportedAspect < 20.0f
         ? reportedAspect : static_cast<float>(rewindWidth) / rewindHeight;
-    const unsigned w = aspect >= 1 ? 256 : std::max(1u, static_cast<unsigned>(256 * aspect));
-    const unsigned h = aspect >= 1 ? std::max(1u, static_cast<unsigned>(256 / aspect)) : 256;
+    // Preserve native detail (including pixel-aspect correction), bounded for
+    // the large rewind preview. Never enlarge small frames just to fill 512px.
+    const unsigned edge = static_cast<unsigned>(std::min(512.0f, std::ceil(aspect >= 1
+        ? std::max(static_cast<float>(rewindWidth), rewindHeight * aspect)
+        : std::max(static_cast<float>(rewindHeight), rewindWidth / aspect))));
+    const unsigned w = aspect >= 1 ? edge : std::max(1u, static_cast<unsigned>(edge * aspect));
+    const unsigned h = aspect >= 1 ? std::max(1u, static_cast<unsigned>(edge / aspect)) : edge;
     std::vector<uint8_t> state(size);
     const auto before = rewindVideoFrames;
     const bool saved = core->retro_serialize(state.data(), size);
